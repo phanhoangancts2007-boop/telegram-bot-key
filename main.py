@@ -99,7 +99,7 @@ async def process_order_success(order_code: int):
     supabase.table("orders").update({"status": "completed", "key_code": all_keys_str}).eq("id", order_code).execute()
     
     try:
-        await telegram_app.bot.send_message(user_id, f"🎉 Thanh toán thành công! Đơn hàng #{order_code}\nKey của bạn:\n{keys_formatted}", parse_mode="HTML")
+        await telegram_app.bot.send_message(user_id, f"🎉 Giao dịch thành công! Đơn hàng #{order_code}\nKey của bạn:\n{keys_formatted}", parse_mode="HTML")
         await asyncio.sleep(0.5)
     except Exception as e: pass
 
@@ -107,7 +107,6 @@ async def process_order_success(order_code: int):
         f"✅ <b>ĐƠN HÀNG THANH TOÁN #{order_code}</b>\n\n"
         f"👤 Khách hàng: <b>{esc(u_name)}</b>\n"
         f"🆔 ID: <code>{user_id}</code>\n"
-        f"💬 <a href='tg://user?id={user_id}'>Nhắn tin cho khách</a>\n"
         f"🎮 Sản phẩm: {esc(p_name)} (SL: {req_qty})\n"
         f"🔑 Key đã giao:\n{keys_formatted}"
     )
@@ -132,7 +131,38 @@ def products_view():
     products = supabase.table("products").select("*").order("sort_order").execute().data or []
     if not products: return "🛒 <b>Danh sách sản phẩm</b>\n\nHiện chưa có sản phẩm nào.", None
     
-    text, buttons = "🛒 <b>Danh sách sản phẩm</b>\n\n", []
+    text = "🛒 <b>DANH SÁCH SẢN PHẨM</b>\n\n"
+    
+    # --- BẢNG XẾP HẠNG TOP 5 ---
+    try:
+        current_month = datetime.datetime.now().strftime("%Y-%m")
+        orders_data = supabase.table("orders").select("user_id, total_amount").eq("status", "completed").like("created_at", f"{current_month}%").execute()
+        
+        if orders_data.data:
+            user_totals = {}
+            for o in orders_data.data:
+                uid = o["user_id"]
+                user_totals[uid] = user_totals.get(uid, 0) + (o.get("total_amount", 0) or 0)
+                
+            top_users = sorted(user_totals.items(), key=lambda x: x[1], reverse=True)[:5]
+            
+            if top_users:
+                top_ids = [str(u[0]) for u in top_users]
+                u_res = supabase.table("bot_users").select("user_id, full_name").in_("user_id", top_ids).execute()
+                name_map = {u["user_id"]: u["full_name"] for u in u_res.data} if u_res.data else {}
+                
+                text += "🏆 <b>BẢNG XẾP HẠNG THÁNG NÀY</b>\n"
+                icons = ["🥇", "🥈", "🥉", "🏅", "🏅"]
+                for i, (uid, total) in enumerate(top_users):
+                    name = name_map.get(uid, "Khách")
+                    if len(name) > 15: name = name[:15] + "..."
+                    text += f"{icons[i]} <b>{esc(name)}</b> - {total:,}đ\n"
+                text += "\n━━━━━━━━━━━━━━━━━━━━\n\n"
+    except Exception as e:
+        logger.error(f"Lỗi top: {e}")
+    # -----------------------------
+    
+    buttons = []
     maint = is_maintenance()
     if maint: text += "⚠️ <b>SHOP ĐANG BẢO TRÌ!</b>\n\n"
 
@@ -174,14 +204,16 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "👉 <code>/delkey key_code</code> (Xóa 1 key lỗi)\n"
         "👉 <code>/stock</code> (Xem tồn kho)\n\n"
         "<b>🧾 QUẢN LÝ ĐƠN HÀNG & KHÁCH</b>\n"
+        "👉 <code>/congtien ID Số_tiền</code> (Cộng tiền ví)\n"
+        "👉 <code>/tru_tien ID Số_tiền</code> (Trừ tiền ví)\n"
+        "👉 <code>/check ID_Khách</code> (Xem số dư & lịch sử)\n"
         "👉 <code>/duyet Ma_Don</code> (Duyệt tay nếu lỗi auto)\n"
         "👉 <code>/sold</code> (Xem 10 đơn gần nhất)\n"
-        "👉 <code>/find Mã_Đơn</code> (Xem chi tiết & nhắn tin)\n"
-        "👉 <code>/check ID_Khách</code> (Xem lịch sử chi tiêu)\n"
-        "👉 <code>/addmoney ID Số_tiền</code> (Cộng/trừ tiền)\n\n"
+        "👉 <code>/find Mã_Đơn</code> (Xem chi tiết đơn)\n\n"
         "<b>⚙️ HỆ THỐNG</b>\n"
         "👉 <code>/stats</code> (Doanh thu tổng)\n"
         "👉 <code>/top</code> (Top sản phẩm bán chạy)\n"
+        "👉 <code>/topkhach</code> (Top 5 khách chi tiêu tháng)\n"
         "👉 <code>/addcoupon Mã | percent/fixed | Số_giảm</code>\n"
         "👉 <code>/maintenance on/off</code> (Bảo trì)\n"
         "👉 <code>/broadcast Nội_dung</code> (Gửi tất cả khách)\n"
@@ -251,98 +283,40 @@ async def cmd_stock(update, context):
     await update.message.reply_text(text, parse_mode="HTML")
 
 # --- ĐƠN HÀNG & KHÁCH ---
+async def cmd_congtien(update, context):
+    if not is_admin(update.effective_user.id) or len(context.args) != 2 or not context.args[1].replace("-", "").isdigit(): 
+        return await update.message.reply_text("Cú pháp: /congtien ID Số_tiền")
+    user_id = int(context.args[0]); amount = int(context.args[1])
+    res = supabase.table("bot_users").select("balance").eq("user_id", user_id).execute()
+    if not res.data: return await update.message.reply_text("❌ Không tìm thấy user.")
+    new_bal = (res.data[0].get("balance", 0) or 0) + amount
+    supabase.table("bot_users").update({"balance": new_bal}).eq("user_id", user_id).execute()
+    try: 
+        await context.bot.send_message(user_id, f"💰 Tài khoản của bạn đã được Admin cộng: <b>{amount:,}đ</b>\nSố dư hiện tại: <b>{new_bal:,}đ</b>", parse_mode="HTML")
+    except: pass
+    await update.message.reply_text(f"✅ Đã cộng {amount:,}đ cho {user_id}. Số dư mới: {new_bal:,}đ")
+
+async def cmd_tru_tien(update, context):
+    if not is_admin(update.effective_user.id) or len(context.args) != 2 or not context.args[1].replace("-", "").isdigit(): 
+        return await update.message.reply_text("Cú pháp: /tru_tien ID Số_tiền")
+    user_id = int(context.args[0]); amount = int(context.args[1])
+    res = supabase.table("bot_users").select("balance").eq("user_id", user_id).execute()
+    if not res.data: return await update.message.reply_text("❌ Không tìm thấy user.")
+    new_bal = (res.data[0].get("balance", 0) or 0) - amount
+    supabase.table("bot_users").update({"balance": new_bal}).eq("user_id", user_id).execute()
+    try: 
+        await context.bot.send_message(user_id, f"⚠️ Tài khoản của bạn đã bị Admin trừ: <b>{amount:,}đ</b>\nSố dư hiện tại: <b>{new_bal:,}đ</b>", parse_mode="HTML")
+    except: pass
+    await update.message.reply_text(f"✅ Đã trừ {amount:,}đ của {user_id}. Số dư mới: {new_bal:,}đ")
+
 async def cmd_duyet(update, context):
     if not is_admin(update.effective_user.id) or len(context.args) != 1: 
         return await update.message.reply_text("Cú pháp: /duyet Mã_Đơn")
     try: o_id = int(context.args[0])
     except: return await update.message.reply_text("Mã đơn phải là số.")
-    
     success = await process_order_success(o_id)
-    if success: await update.message.reply_text(f"✅ Đã duyệt thủ công đơn #{o_id} và gửi key cho khách.")
-    else: await update.message.reply_text(f"❌ Lỗi: Đơn #{o_id} không ở trạng thái chờ, hoặc đã hết key trong kho.")
-
-# --- ĐÃ TỐI ƯU LẠI HÀM SOLD ---
-async def cmd_sold(update, context):
-    if not is_admin(update.effective_user.id): return
-    
-    try:
-        # Lấy 10 đơn hoàn thành gần nhất
-        res = supabase.table("orders").select("*").eq("status", "completed").order("created_at", desc=True).limit(10).execute()
-        if not res.data: 
-            return await update.message.reply_text("Chưa có đơn hàng nào được bán.")
-            
-        orders = res.data
-        
-        # Gom tất cả user_id và product_id lại để truy vấn 1 lần (tránh lag)
-        user_ids = list(set([o["user_id"] for o in orders]))
-        product_ids = list(set([o["product_id"] for o in orders]))
-        
-        users_res = supabase.table("bot_users").select("user_id, full_name").in_("user_id", user_ids).execute()
-        user_map = {u["user_id"]: u["full_name"] for u in users_res.data} if users_res.data else {}
-        
-        prods_res = supabase.table("products").select("id, name").in_("id", product_ids).execute()
-        prod_map = {p["id"]: p["name"] for p in prods_res.data} if prods_res.data else {}
-
-        text = "🧾 <b>10 ĐƠN HÀNG GẦN NHẤT</b>\n\n"
-        for o in orders:
-            u_name = user_map.get(o["user_id"], "Khách")
-            p_name = prod_map.get(o["product_id"], "SP đã xóa")
-            
-            key_code = o.get('key_code') or ''
-            keys_list = key_code.split('\n') if key_code else []
-            keys_preview = f"<code>{esc(keys_list[0])}</code>" if keys_list else "Không có"
-            if len(keys_list) > 1: 
-                keys_preview += f" (+{len(keys_list)-1} key)"
-                
-            total = o.get('total_amount', 0) or 0
-            
-            text += (
-                f"<b>Đơn #{o['id']}</b> - {esc(u_name)}\n"
-                f"└ SP: {esc(p_name)} (SL: {o.get('quantity', 1)})\n"
-                f"└ Tổng: <b>{total:,}đ</b>\n"
-                f"└ Key: {keys_preview}\n\n"
-            )
-        await update.message.reply_text(text, parse_mode="HTML")
-    except Exception as e:
-        logger.error(f"Lỗi cmd_sold: {e}")
-        await update.message.reply_text(f"❌ Lỗi tải danh sách đơn: {e}")
-
-async def cmd_find(update, context):
-    if not is_admin(update.effective_user.id) or len(context.args) != 1: return
-    try: o_id = int(context.args[0])
-    except: return await update.message.reply_text("Mã đơn phải là số.")
-    
-    res = supabase.table("orders").select("*, products(name)").eq("id", o_id).execute()
-    if not res.data: return await update.message.reply_text("❌ Không thấy đơn.")
-    o = res.data[0]
-    
-    u_res = supabase.table("bot_users").select("full_name").eq("user_id", o["user_id"]).execute()
-    u_name = u_res.data[0]["full_name"] if u_res.data else "N/A"
-    
-    p_name = o['products']['name'] if o.get('products') else "SP đã xóa"
-    created_at = o.get('created_at', '')[:16] if o.get('created_at') else "N/A"
-    
-    text = (
-        f"🔍 <b>THÔNG TIN ĐƠN HÀNG #{o['id']}</b>\n\n"
-        f"👤 Khách: <b>{esc(u_name)}</b>\n"
-        f"🆔 ID: <code>{o['user_id']}</code>\n"
-        f"🎮 SP: {esc(p_name)} (SL: {o.get('quantity', 1)})\n"
-        f"💰 Tổng: {o.get('total_amount', 0):,}đ\n"
-        f"📅 Ngày: {created_at}\n"
-        f"📌 Trạng thái: <b>{o['status']}</b>\n\n"
-    )
-    
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Nhắn tin cho khách", url=f"tg://user?id={o['user_id']}")]])
-    
-    key_code = o.get('key_code') or ''
-    if key_code:
-        keys_split = key_code.split('\n')
-        text += f"🔑 Key đã giao:\n" + "\n".join([f"<code>{esc(k)}</code>" for k in keys_split])
-        if len(keys_split) > 5:
-            text = text.replace("🔑 Key đã giao:\n", "🔑 Key đã giao (5 key đầu):\n")
-            text = "\n".join(text.split('\n')[:14]) + "\n<i>... (Còn nữa)</i>"
-    
-    await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
+    if success: await update.message.reply_text(f"✅ Đã duyệt đơn #{o_id} và gửi key cho khách.")
+    else: await update.message.reply_text(f"❌ Lỗi: Đơn #{o_id} không ở trạng thái chờ, hoặc đã hết key.")
 
 async def cmd_check(update, context):
     if not is_admin(update.effective_user.id) or len(context.args) != 1: return
@@ -361,22 +335,58 @@ async def cmd_check(update, context):
         f"👤 <b>THÔNG TIN KHÁCH HÀNG</b>\n\n"
         f"Tên: <b>{esc(u.get('full_name', 'N/A'))}</b>\n"
         f"ID: <code>{u['user_id']}</code>\n"
-        f"💰 Số dư: <b>{u.get('balance', 0):,}đ</b>\n"
+        f"💰 Số dư ví: <b>{u.get('balance', 0):,}đ</b>\n"
         f"🧾 Tổng đơn đã mua: <b>{total_orders}</b>\n"
         f"💸 Tổng chi tiêu: <b>{total_spent:,}đ</b>"
     )
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Nhắn tin", url=f"tg://user?id={user_id}")]])
     await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
-async def cmd_addmoney(update, context):
+async def cmd_sold(update, context):
     if not is_admin(update.effective_user.id): return
-    if len(context.args) != 2 or not context.args[1].replace("-", "").isdigit(): return
-    user_id = int(context.args[0]); amount = int(context.args[1])
-    res = supabase.table("bot_users").select("balance").eq("user_id", user_id).execute()
-    if not res.data: return
-    new_bal = (res.data[0].get("balance", 0) or 0) + amount
-    supabase.table("bot_users").update({"balance": new_bal}).eq("user_id", user_id).execute()
-    await update.message.reply_text(f"✅ Số dư mới của {user_id}: {new_bal:,}đ")
+    try:
+        res = supabase.table("orders").select("*, products(name)").eq("status", "completed").order("created_at", desc=True).limit(10).execute()
+        if not res.data: return await update.message.reply_text("Chưa có đơn hàng nào được bán.")
+        orders = res.data
+        user_ids = list(set([o["user_id"] for o in orders]))
+        product_ids = list(set([o["product_id"] for o in orders]))
+        users_res = supabase.table("bot_users").select("user_id, full_name").in_("user_id", user_ids).execute()
+        user_map = {u["user_id"]: u["full_name"] for u in users_res.data} if users_res.data else {}
+        prods_res = supabase.table("products").select("id, name").in_("id", product_ids).execute()
+        prod_map = {p["id"]: p["name"] for p in prods_res.data} if prods_res.data else {}
+
+        text = "🧾 <b>10 ĐƠN HÀNG GẦN NHẤT</b>\n\n"
+        for o in orders:
+            u_name = user_map.get(o["user_id"], "Khách")
+            p_name = prod_map.get(o["product_id"], "SP đã xóa")
+            key_code = o.get('key_code') or ''
+            keys_list = key_code.split('\n') if key_code else []
+            keys_preview = f"<code>{esc(keys_list[0])}</code>" if keys_list else "Không có"
+            if len(keys_list) > 1: keys_preview += f" (+{len(keys_list)-1} key)"
+            total = o.get('total_amount', 0) or 0
+            text += f"<b>Đơn #{o['id']}</b> - {esc(u_name)}\n└ SP: {esc(p_name)} (SL: {o.get('quantity', 1)})\n└ Tổng: <b>{total:,}đ</b>\n└ Key: {keys_preview}\n\n"
+        await update.message.reply_text(text, parse_mode="HTML")
+    except Exception as e:
+        await update.message.reply_text(f"❌ Lỗi tải danh sách đơn: {e}")
+
+async def cmd_find(update, context):
+    if not is_admin(update.effective_user.id) or len(context.args) != 1: return
+    try: o_id = int(context.args[0])
+    except: return await update.message.reply_text("Mã đơn phải là số.")
+    res = supabase.table("orders").select("*, products(name)").eq("id", o_id).execute()
+    if not res.data: return await update.message.reply_text("❌ Không thấy đơn.")
+    o = res.data[0]
+    u_res = supabase.table("bot_users").select("full_name").eq("user_id", o["user_id"]).execute()
+    u_name = u_res.data[0]["full_name"] if u_res.data else "N/A"
+    p_name = o['products']['name'] if o.get('products') else "SP đã xóa"
+    created_at = o.get('created_at', '')[:16] if o.get('created_at') else "N/A"
+    text = f"🔍 <b>ĐƠN HÀNG #{o['id']}</b>\n\n👤 Khách: <b>{esc(u_name)}</b>\n🆔 ID: <code>{o['user_id']}</code>\n🎮 SP: {esc(p_name)} (SL: {o.get('quantity', 1)})\n💰 Tổng: {o.get('total_amount', 0):,}đ\n📅 Ngày: {created_at}\n📌 Trạng thái: <b>{o['status']}</b>\n\n"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Nhắn tin cho khách", url=f"tg://user?id={o['user_id']}")]])
+    key_code = o.get('key_code') or ''
+    if key_code:
+        keys_split = key_code.split('\n')
+        text += f"🔑 Key đã giao:\n" + "\n".join([f"<code>{esc(k)}</code>" for k in keys_split])
+    await update.message.reply_text(text, reply_markup=kb, parse_mode="HTML")
 
 # --- HỆ THỐNG ---
 async def cmd_stats(update, context):
@@ -385,25 +395,40 @@ async def cmd_stats(update, context):
     completed = [o for o in orders if o["status"] == "completed"]
     pending = [o for o in orders if o["status"] == "pending"]
     revenue = sum(o.get("total_amount", 0) for o in completed)
-    
     text = f"📊 <b>THỐNG KÊ TỔNG QUAN</b>\n\n💰 Doanh thu: <b>{revenue:,}đ</b>\n✅ Đơn hoàn thành: <b>{len(completed)}</b>\n⏳ Đơn đang chờ: <b>{len(pending)}</b>"
     await update.message.reply_text(text, parse_mode="HTML")
 
 async def cmd_top(update, context):
     if not is_admin(update.effective_user.id): return
     res = supabase.table("orders").select("product_id, quantity, products(name)").eq("status", "completed").execute()
-    if not res.data: return await update.message.reply_text("Chưa có dữ liệu bán hàng.")
-    
+    if not res.data: return await update.message.reply_text("Chưa có dữ liệu.")
     counts = {}
     for o in res.data:
         if not o.get('products'): continue
         p_name = o["products"]["name"]
         counts[p_name] = counts.get(p_name, 0) + o["quantity"]
-    
     sorted_counts = sorted(counts.items(), key=lambda x: x[1], reverse=True)[:5]
     text = "🏆 <b>TOP 5 SẢN PHẨM BÁN CHẠY</b>\n\n"
     for i, (name, qty) in enumerate(sorted_counts, 1):
         text += f"{i}. <b>{esc(name)}</b>: {qty} key\n"
+    await update.message.reply_text(text, parse_mode="HTML")
+
+async def cmd_topkhach(update, context):
+    if not is_admin(update.effective_user.id): return
+    current_month = datetime.datetime.now().strftime("%Y-%m")
+    if context.args and len(context.args) == 1: current_month = context.args[0]
+    res = supabase.table("orders").select("user_id, total_amount").eq("status", "completed").like("created_at", f"{current_month}%").execute()
+    if not res.data: return await update.message.reply_text(f"Tháng {current_month} chưa có đơn.")
+    user_totals = {}
+    for o in res.data: user_totals[o["user_id"]] = user_totals.get(o["user_id"], 0) + (o.get("total_amount", 0) or 0)
+    top_users = sorted(user_totals.items(), key=lambda x: x[1], reverse=True)[:5]
+    top_ids = [str(u[0]) for u in top_users]
+    u_res = supabase.table("bot_users").select("user_id, full_name").in_("user_id", top_ids).execute()
+    name_map = {u["user_id"]: u["full_name"] for u in u_res.data} if u_res.data else {}
+    text = f"👑 <b>TOP 5 KHÁCH HÀNG THÁNG {current_month}</b>\n\n"
+    for i, (uid, total) in enumerate(top_users, 1):
+        name = name_map.get(uid, "Khách")
+        text += f"<b>{i}. {esc(name)}</b>\n🆔 ID: <code>{uid}</code>\n💰 Tổng chi: <b>{total:,}đ</b>\n💬 <a href='tg://user?id={uid}'>Nhắn tin</a>\n\n"
     await update.message.reply_text(text, parse_mode="HTML")
 
 async def cmd_addcoupon(update, context):
@@ -460,6 +485,35 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         p = res.data[0]
         total = p["price"] * qty
         
+        # 1. KIỂM TRA SỐ DƯ VÍ CỦA KHÁCH HÀNG
+        u_res = supabase.table("bot_users").select("balance").eq("user_id", user.id).execute()
+        current_balance = u_res.data[0].get("balance", 0) or 0 if u_res.data else 0
+
+        if current_balance >= total:
+            # NẾU ĐỦ TIỀN -> TRỪ VÍ VÀ GIAO KEY LUÔN
+            new_balance = current_balance - total
+            supabase.table("bot_users").update({"balance": new_balance}).eq("user_id", user.id).execute()
+            
+            # Tạo đơn hàng Completed luôn
+            order = supabase.table("orders").insert({"user_id": user.id, "product_id": p_id, "quantity": qty, "status": "pending", "total_amount": total}).execute().data[0]
+            o_id = order["id"]
+            
+            success = await process_order_success(o_id)
+            if success:
+                await query.message.edit_text(
+                    f"✅ <b>THANH TOÁN BẰNG VÍ THÀNH CÔNG!</b>\n\n"
+                    f"Mã đơn: <b>#{o_id}</b>\n"
+                    f"Đã trừ: <b>{total:,}đ</b>\n"
+                    f"Số dư còn lại: <b>{new_balance:,}đ</b>\n\n"
+                    f"Key đã được gửi vào tin nhắn riêng của bạn!",
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("⬅️ Quay lại", callback_data="show_products")]])
+                )
+            else:
+                await query.message.edit_text("❌ Lỗi kho hàng! Vui lòng báo Admin.")
+            await query.answer()
+            return
+
+        # NẾU KHÔNG ĐỦ TIỀN -> HIỂN THỊ THÔNG BÁO VÀ CHUYỂN QUA PAYOS
         order = supabase.table("orders").insert({"user_id": user.id, "product_id": p_id, "quantity": qty, "status": "pending", "total_amount": total}).execute().data[0]
         o_id = order["id"]
         
@@ -486,6 +540,8 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             payment_link = await payos_client.payment_requests.create(payment_request)
             
+            warning_text = f"⚠️ <b>Số dư ví của bạn không đủ ({current_balance:,}đ / {total:,}đ)</b>\nVui lòng thanh toán qua PayOS:\n\n" if current_balance > 0 else ""
+            
             kb = InlineKeyboardMarkup([
                 [InlineKeyboardButton("💳 Thanh toán ngay", url=payment_link.checkout_url)],
                 [InlineKeyboardButton("✅ Tôi đã chuyển khoản", callback_data=f"check_paid:{o_id}")],
@@ -493,10 +549,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ])
             
             await query.message.edit_text(
-                f"✅ Đã tạo đơn hàng <b>#{o_id}</b>\n\n"
+                f"{warning_text}✅ Đã tạo đơn hàng <b>#{o_id}</b>\n\n"
                 f"SP: <b>{esc(p['name'])}</b> (SL: <b>{qty}</b>)\n"
                 f"Tổng tiền: <b>{total:,}đ</b>\n\n"
-                f"Vui lòng bấm nút bên dưới để thanh toán qua payOS.",
+                f"Vui lòng bấm nút bên dưới để thanh toán.",
                 reply_markup=kb,
                 parse_mode="HTML"
             )
@@ -590,14 +646,16 @@ telegram_app.add_handler(CommandHandler("delkey", cmd_delkey))
 telegram_app.add_handler(CommandHandler("stock", cmd_stock))
 telegram_app.add_handler(CommandHandler("stats", cmd_stats))
 telegram_app.add_handler(CommandHandler("top", cmd_top))
+telegram_app.add_handler(CommandHandler("topkhach", cmd_topkhach))
 telegram_app.add_handler(CommandHandler("sold", cmd_sold))
 telegram_app.add_handler(CommandHandler("find", cmd_find))
 telegram_app.add_handler(CommandHandler("check", cmd_check))
 telegram_app.add_handler(CommandHandler("duyet", cmd_duyet))
+telegram_app.add_handler(CommandHandler("congtien", cmd_congtien)) # Thêm lệnh cộng tiền
+telegram_app.add_handler(CommandHandler("tru_tien", cmd_tru_tien)) # Thêm lệnh trừ tiền
 telegram_app.add_handler(CommandHandler("addcoupon", cmd_addcoupon))
 telegram_app.add_handler(CommandHandler("maintenance", cmd_maintenance))
 telegram_app.add_handler(CommandHandler("broadcast", cmd_broadcast))
-telegram_app.add_handler(CommandHandler("addmoney", cmd_addmoney))
 telegram_app.add_handler(MessageHandler(filters.Text([BTN_SHOP]), msg_shop))
 telegram_app.add_handler(MessageHandler(filters.Text([BTN_ADMIN]), msg_admin))
 telegram_app.add_handler(CallbackQueryHandler(handle_callback))
