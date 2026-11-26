@@ -107,7 +107,7 @@ async def process_order_success(order_code: int):
         f"✅ <b>ĐƠN HÀNG THANH TOÁN #{order_code}</b>\n\n"
         f"👤 Khách hàng: <b>{esc(u_name)}</b>\n"
         f"🆔 ID: <code>{user_id}</code>\n"
-        f"🎮 Sản phẩm: {esc(p_name)} (SL: {req_qty})\n"
+        f"🎮 Sản phẩm: <b>[{esc(o['product_id'])}] - {esc(p_name)}</b> (SL: {req_qty})\n"
         f"🔑 Key đã giao:\n{keys_formatted}"
     )
     for ad in ADMIN_IDS:
@@ -168,7 +168,8 @@ def products_view():
 
     for p in products:
         stock = stock_of(p["id"])
-        text += f"• <b>{esc(p['name'])}</b>\n💰 <code>{p['price']:,}đ</code> | {('✅ Còn ' + str(stock)) if stock > 0 else '❌ Hết hàng'}\n\n"
+        # HIỂN THỊ RÕ MÃ VÀ TÊN
+        text += f"• <b>[{esc(p['id'])}]</b> - <b>{esc(p['name'])}</b>\n💰 <code>{p['price']:,}đ</code> | {('✅ Còn ' + str(stock)) if stock > 0 else '❌ Hết hàng'}\n\n"
         if stock > 0 and not maint: 
             buttons.append([InlineKeyboardButton(f"Mua {p['name']}", callback_data=f"select_qty:{p['id']}:1")])
     return text, (InlineKeyboardMarkup(buttons) if buttons else None)
@@ -197,11 +198,12 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (
         "⚙️ <b>DANH SÁCH LỆNH ADMIN</b>\n\n"
         "<b>📦 QUẢN LÝ SẢN PHẨM & KHO</b>\n"
-        "👉 <code>/addprod id | Tên | Giá | Mô tả</code>\n"
-        "👉 <code>/setprice id Giá</code> | <code>/setname id Tên</code>\n"
-        "👉 <code>/delprod id</code>\n"
-        "👉 <code>/addkey id key1 key2...</code> (Tự chống trùng)\n"
+        "👉 <code>/addprod ID | Tên | Giá | Mô tả</code>\n"
+        "👉 <code>/setprice ID Giá</code> | <code>/setname ID Tên</code>\n"
+        "👉 <code>/delprod ID</code>\n"
+        "👉 <code>/addkey ID key1 key2...</code>\n"
         "👉 <code>/delkey key_code</code> (Xóa 1 key lỗi)\n"
+        "👉 <code>/checkprod</code> (Xem toàn bộ ID & Tên SP)\n"
         "👉 <code>/stock</code> (Xem tồn kho)\n\n"
         "<b>🧾 QUẢN LÝ ĐƠN HÀNG & KHÁCH</b>\n"
         "👉 <code>/congtien ID Số_tiền</code> (Cộng tiền ví)\n"
@@ -221,33 +223,43 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(text, parse_mode="HTML")
 
 # --- SẢN PHẨM & KHO ---
+async def cmd_checkprod(update, context):
+    if not is_admin(update.effective_user.id): return
+    products = supabase.table("products").select("*").order("sort_order").execute().data or []
+    if not products: return await update.message.reply_text("Chưa có sản phẩm nào.")
+    
+    text = "📋 <b>DANH SÁCH ID & TÊN SẢN PHẨM</b>\n\n"
+    for p in products:
+        text += f"🆔 ID: <code>{esc(p['id'])}</code>\n└ Tên: <b>{esc(p['name'])}</b>\n└ Giá: {p['price']:,}đ\n\n"
+    await update.message.reply_text(text, parse_mode="HTML")
+
 async def cmd_addprod(update, context):
     if not is_admin(update.effective_user.id): return
     raw = update.message.text.split(maxsplit=1)
     parts = [x.strip() for x in raw[1].split("|")] if len(raw) > 1 else []
     if len(parts) >= 3 and parts[2].replace(",", "").isdigit():
         supabase.table("products").upsert({"id": parts[0], "name": parts[1], "price": int(parts[2].replace(",", "")), "description": parts[3] if len(parts)>3 else ""}).execute()
-        await update.message.reply_text(f"✅ Đã lưu SP {parts[0]}")
-    else: await update.message.reply_text("Cú pháp: /addprod id | Tên | Giá | Mô tả")
+        await update.message.reply_text(f"✅ Đã lưu SP <code>{parts[0]}</code> - {esc(parts[1])}", parse_mode="HTML")
+    else: await update.message.reply_text("Cú pháp: /addprod ID | Tên | Giá | Mô tả")
 
 async def cmd_setprice(update, context):
     if not is_admin(update.effective_user.id): return
-    if len(context.args) != 2 or not context.args[1].replace(",", "").isdigit(): return await update.message.reply_text("Cú pháp: /setprice id Giá")
+    if len(context.args) != 2 or not context.args[1].replace(",", "").isdigit(): return await update.message.reply_text("Cú pháp: /setprice ID Giá")
     supabase.table("products").update({"price": int(context.args[1].replace(",", ""))}).eq("id", context.args[0]).execute()
-    await update.message.reply_text(f"✅ Đã đổi giá {context.args[0]}")
+    await update.message.reply_text(f"✅ Đã đổi giá SP <code>{context.args[0]}</code>", parse_mode="HTML")
 
 async def cmd_setname(update, context):
     if not is_admin(update.effective_user.id): return
     parts = update.message.text.split(maxsplit=2)
-    if len(parts) < 3: return await update.message.reply_text("Cú pháp: /setname id Tên_mới")
+    if len(parts) < 3: return await update.message.reply_text("Cú pháp: /setname ID Tên_mới")
     supabase.table("products").update({"name": parts[2]}).eq("id", parts[1]).execute()
-    await update.message.reply_text(f"✅ Đã đổi tên {parts[1]}")
+    await update.message.reply_text(f"✅ Đã đổi tên SP <code>{parts[1]}</code> thành <b>{esc(parts[2])}</b>", parse_mode="HTML")
 
 async def cmd_delprod(update, context):
     if not is_admin(update.effective_user.id): return
-    if len(context.args) != 1: return await update.message.reply_text("Cú pháp: /delprod id")
+    if len(context.args) != 1: return await update.message.reply_text("Cú pháp: /delprod ID")
     supabase.table("products").delete().eq("id", context.args[0]).execute()
-    await update.message.reply_text(f"🗑 Đã xóa SP {context.args[0]} và toàn bộ key.")
+    await update.message.reply_text(f"🗑 Đã xóa SP <code>{context.args[0]}</code> và toàn bộ key.", parse_mode="HTML")
 
 async def cmd_addkey(update, context):
     if not is_admin(update.effective_user.id): return
@@ -262,10 +274,10 @@ async def cmd_addkey(update, context):
         if not new_keys: return await update.message.reply_text("⚠️ Tất cả key này đã tồn tại trong kho!")
         supabase.table("keys").insert([{"product_id": p_id, "key_code": k, "is_sold": False} for k in new_keys]).execute()
         
-        msg = f"✅ Đã thêm {len(new_keys)} key mới cho SP {p_id}."
+        msg = f"✅ Đã thêm {len(new_keys)} key mới cho SP <code>{p_id}</code>."
         if len(raw_keys) > len(new_keys): msg += f"\n⚠️ Đã bỏ qua {len(raw_keys) - len(new_keys)} key bị trùng."
-        await update.message.reply_text(msg)
-    else: await update.message.reply_text("Cú pháp: /addkey id key1 key2...")
+        await update.message.reply_text(msg, parse_mode="HTML")
+    else: await update.message.reply_text("Cú pháp: /addkey ID key1 key2...")
 
 async def cmd_delkey(update, context):
     if not is_admin(update.effective_user.id): return
@@ -279,7 +291,8 @@ async def cmd_stock(update, context):
     if not is_admin(update.effective_user.id): return
     products = supabase.table("products").select("*").execute().data or []
     text = "📦 <b>Tồn kho:</b>\n\n"
-    for p in products: text += f"• {esc(p['name'])}: <b>{stock_of(p['id'])}</b>\n"
+    for p in products: 
+        text += f"• <code>{esc(p['id'])}</code> - <b>{esc(p['name'])}</b>: {stock_of(p['id'])} key\n"
     await update.message.reply_text(text, parse_mode="HTML")
 
 # --- ĐƠN HÀNG & KHÁCH ---
@@ -364,7 +377,7 @@ async def cmd_sold(update, context):
             keys_preview = f"<code>{esc(keys_list[0])}</code>" if keys_list else "Không có"
             if len(keys_list) > 1: keys_preview += f" (+{len(keys_list)-1} key)"
             total = o.get('total_amount', 0) or 0
-            text += f"<b>Đơn #{o['id']}</b> - {esc(u_name)}\n└ SP: {esc(p_name)} (SL: {o.get('quantity', 1)})\n└ Tổng: <b>{total:,}đ</b>\n└ Key: {keys_preview}\n\n"
+            text += f"<b>Đơn #{o['id']}</b> - {esc(u_name)}\n└ SP: <b>[{esc(o['product_id'])}]</b> {esc(p_name)} (SL: {o.get('quantity', 1)})\n└ Tổng: <b>{total:,}đ</b>\n└ Key: {keys_preview}\n\n"
         await update.message.reply_text(text, parse_mode="HTML")
     except Exception as e:
         await update.message.reply_text(f"❌ Lỗi tải danh sách đơn: {e}")
@@ -380,7 +393,7 @@ async def cmd_find(update, context):
     u_name = u_res.data[0]["full_name"] if u_res.data else "N/A"
     p_name = o['products']['name'] if o.get('products') else "SP đã xóa"
     created_at = o.get('created_at', '')[:16] if o.get('created_at') else "N/A"
-    text = f"🔍 <b>ĐƠN HÀNG #{o['id']}</b>\n\n👤 Khách: <b>{esc(u_name)}</b>\n🆔 ID: <code>{o['user_id']}</code>\n🎮 SP: {esc(p_name)} (SL: {o.get('quantity', 1)})\n💰 Tổng: {o.get('total_amount', 0):,}đ\n📅 Ngày: {created_at}\n📌 Trạng thái: <b>{o['status']}</b>\n\n"
+    text = f"🔍 <b>ĐƠN HÀNG #{o['id']}</b>\n\n👤 Khách: <b>{esc(u_name)}</b>\n🆔 ID: <code>{o['user_id']}</code>\n🎮 SP: <b>[{esc(o['product_id'])}]</b> {esc(p_name)} (SL: {o.get('quantity', 1)})\n💰 Tổng: {o.get('total_amount', 0):,}đ\n📅 Ngày: {created_at}\n📌 Trạng thái: <b>{o['status']}</b>\n\n"
     kb = InlineKeyboardMarkup([[InlineKeyboardButton("💬 Nhắn tin cho khách", url=f"tg://user?id={o['user_id']}")]])
     key_code = o.get('key_code') or ''
     if key_code:
@@ -406,7 +419,9 @@ async def cmd_top(update, context):
     for o in res.data:
         if not o.get('products'): continue
         p_name = o["products"]["name"]
-        counts[p_name] = counts.get(p_name, 0) + o["quantity"]
+        p_id = o["product_id"]
+        key = f"[{p_id}] {p_name}"
+        counts[key] = counts.get(key, 0) + o["quantity"]
     sorted_counts = sorted(counts.items(), key=lambda x: x[1], reverse=True)[:5]
     text = "🏆 <b>TOP 5 SẢN PHẨM BÁN CHẠY</b>\n\n"
     for i, (name, qty) in enumerate(sorted_counts, 1):
@@ -474,7 +489,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         kb_rows = [[InlineKeyboardButton(f"✅ {q}" if q == qty else str(q), callback_data=f"select_qty:{p_id}:{q}") for q in [1,2,3,5] if q <= max_stock]]
         kb_rows.append([InlineKeyboardButton(f"🛒 Xác nhận mua {qty} ({p['price']*qty:,}đ)", callback_data=f"buy:{p_id}:{qty}")])
         kb_rows.append([InlineKeyboardButton("⬅️ Quay lại", callback_data="show_products")])
-        await safe_edit(query, f"Sản phẩm: <b>{esc(p['name'])}</b>\nTồn: {max_stock}\nChọn SL: <b>{qty}</b>", InlineKeyboardMarkup(kb_rows))
+        await safe_edit(query, f"Sản phẩm: <b>[{esc(p['id'])}]</b> - <b>{esc(p['name'])}</b>\nTồn: {max_stock}\nChọn SL: <b>{qty}</b>", InlineKeyboardMarkup(kb_rows))
         await query.answer()
         return
 
@@ -503,6 +518,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.edit_text(
                     f"✅ <b>THANH TOÁN BẰNG VÍ THÀNH CÔNG!</b>\n\n"
                     f"Mã đơn: <b>#{o_id}</b>\n"
+                    f"SP: <b>[{esc(p['id'])}]</b> - {esc(p['name'])}\n"
                     f"Đã trừ: <b>{total:,}đ</b>\n"
                     f"Số dư còn lại: <b>{new_balance:,}đ</b>\n\n"
                     f"Key đã được gửi vào tin nhắn riêng của bạn!",
@@ -521,7 +537,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"🔔 <b>CÓ ĐƠN HÀNG MỚI CHỜ THANH TOÁN</b>\n\n"
             f"🆔 Đơn: <b>#{o_id}</b>\n"
             f"👤 Khách: <a href='tg://user?id={user.id}'>{esc(user.full_name)}</a>\n"
-            f"🎮 SP: {esc(p['name'])} (SL: {qty})\n"
+            f"🎮 SP: <b>[{esc(p['id'])}]</b> {esc(p['name'])} (SL: {qty})\n"
             f"💰 Tổng: <b>{total:,}đ</b>\n\n"
             f"<i>(Nếu khách báo đã CK mà bot chưa nhả, gõ lệnh /duyet {o_id})</i>"
         )
@@ -550,7 +566,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             
             await query.message.edit_text(
                 f"{warning_text}✅ Đã tạo đơn hàng <b>#{o_id}</b>\n\n"
-                f"SP: <b>{esc(p['name'])}</b> (SL: <b>{qty}</b>)\n"
+                f"SP: <b>[{esc(p['id'])}]</b> - <b>{esc(p['name'])}</b> (SL: <b>{qty}</b>)\n"
                 f"Tổng tiền: <b>{total:,}đ</b>\n\n"
                 f"Vui lòng bấm nút bên dưới để thanh toán.",
                 reply_markup=kb,
@@ -648,6 +664,7 @@ telegram_app.add_handler(CommandHandler("setname", cmd_setname))
 telegram_app.add_handler(CommandHandler("delprod", cmd_delprod))
 telegram_app.add_handler(CommandHandler("addkey", cmd_addkey))
 telegram_app.add_handler(CommandHandler("delkey", cmd_delkey))
+telegram_app.add_handler(CommandHandler("checkprod", cmd_checkprod)) # Lệnh mới
 telegram_app.add_handler(CommandHandler("stock", cmd_stock))
 telegram_app.add_handler(CommandHandler("stats", cmd_stats))
 telegram_app.add_handler(CommandHandler("top", cmd_top))
