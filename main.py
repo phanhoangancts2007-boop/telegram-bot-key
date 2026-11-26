@@ -563,9 +563,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.answer()
         return
 
+    # ==================== KIỂM TRA THANH TOÁN (CÓ DELAY & HỖ TRỢ) ====================
     elif data.startswith("check_paid:"):
         o_id = int(data.split(":")[1])
-        await query.answer("Đang kiểm tra giao dịch với payOS...", show_alert=True)
+        
+        # Thông báo cho khách chờ 3 giây để payOS đối soát
+        await query.answer("Đang kiểm tra, vui lòng đợi 3 giây...", show_alert=True)
+        await asyncio.sleep(3) 
         
         try:
             async with httpx.AsyncClient() as client:
@@ -580,12 +584,13 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     else:
                         await query.message.edit_text(f"⚠️ Đã thanh toán nhưng đang hết key hoặc đơn đang được xử lý. Vui lòng báo Admin!", reply_markup=None)
                 else:
+                    # THÔNG BÁO LỖI VÀ HIỆN NÚT LIÊN HỆ ADMIN
                     await query.message.edit_text(
-                        f"⏳ Hệ thống payOS đang đối soát giao dịch <b>#{o_id}</b> (có thể mất 1-2 phút).\n"
+                        f"⏳ Hệ thống payOS đang đối soát giao dịch <b>#{o_id}</b> (có thể mất 1-2 phút).\n\n"
                         f"Nếu bạn đã chuyển thành công, vui lòng bấm lại sau ít phút, hoặc nhắn tin cho Admin để được duyệt ngay.",
                         reply_markup=InlineKeyboardMarkup([
                             [InlineKeyboardButton("🔄 Thử lại", callback_data=f"check_paid:{o_id}")],
-                            [InlineKeyboardButton("💬 Liên hệ Admin", url="https://t.me/xonnchamuser")]
+                            [InlineKeyboardButton("💬 Nhắn tin Admin (@xonnchamuser)", url="https://t.me/xonnchamuser")]
                         ])
                     )
         except Exception as e:
@@ -651,8 +656,8 @@ telegram_app.add_handler(CommandHandler("sold", cmd_sold))
 telegram_app.add_handler(CommandHandler("find", cmd_find))
 telegram_app.add_handler(CommandHandler("check", cmd_check))
 telegram_app.add_handler(CommandHandler("duyet", cmd_duyet))
-telegram_app.add_handler(CommandHandler("congtien", cmd_congtien)) # Thêm lệnh cộng tiền
-telegram_app.add_handler(CommandHandler("tru_tien", cmd_tru_tien)) # Thêm lệnh trừ tiền
+telegram_app.add_handler(CommandHandler("congtien", cmd_congtien)) 
+telegram_app.add_handler(CommandHandler("tru_tien", cmd_tru_tien)) 
 telegram_app.add_handler(CommandHandler("addcoupon", cmd_addcoupon))
 telegram_app.add_handler(CommandHandler("maintenance", cmd_maintenance))
 telegram_app.add_handler(CommandHandler("broadcast", cmd_broadcast))
